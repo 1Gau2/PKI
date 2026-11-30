@@ -1,369 +1,1063 @@
-# Private PKI + HTTPS Website (OpenSSL, BIND9, Apache)
+#!/usr/bin/env bash
+# =============================================================================
+# Private PKI + HTTPS Website Setup
+# OpenSSL + BIND9 + Apache2 for Ubuntu 22.04 / 24.04
+#
+# Chain: Root CA -> Sub CA -> Website certificate
+#
+# Usage:
+#   chmod +x script.sh
+#   ./script.sh
+#
+# Optional:
+#   DOMAIN=www.example.in ./script.sh
+#   SERVER_IP=192.168.1.11 DOMAIN=www.example.in ./script.sh
+#   FORCE=yes ./script.sh
+#
+# Features:
+#   - Timestamped progress logs
+#   - Visible APT update and installation output
+#   - Private Root CA + Subordinate CA
+#   - Website certificate with SAN
+#   - BIND9 DNS setup
+#   - Apache HTTP to HTTPS redirect
+#   - Windows Root CA import helper
+#   - Certificate and HTTPS validation
+# =============================================================================
 
-Chain of trust:
+set -Eeuo pipefail
 
-```
-rootCA11 (self-signed, trusted by Windows)
-   └── subCA11 (signed by root)
-          └── www.boomshakalaka.in (signed by subCA, used by Apache)
-```
+trap 'echo -e "\n\033[1;31m[ERROR]\033[0m Script failed at line $LINENO. Command: $BASH_COMMAND" >&2' ERR
 
-**Your values** (change if different):
+# =============================================================================
+# COLORS / LOGGING
+# =============================================================================
 
-| Item | Value |
-|------|-------|
-| Ubuntu user | `sarfaraz` |
-| Server IP | `192.168.1.11` (check: `hostname -I`) |
-| Domain | `www.boomshakalaka.in` |
-| Work folder | `~/pKI` |
+BLUE="\033[1;34m"
+GREEN="\033[1;32m"
+RED="\033[1;31m"
+YELLOW="\033[1;33m"
+CYAN="\033[1;36m"
+RESET="\033[0m"
 
-Do the steps **in order**. After each step, run the check command before moving on.
+TOTAL_STEPS=8
+CURRENT_STEP=0
+FAILED=0
 
----
+timestamp() {
+    date '+%H:%M:%S'
+}
 
-## Step 1: Folder structure
+log() {
+    echo -e "\n${BLUE}[$(timestamp)] ==> $*${RESET}"
+}
 
-```bash
-mkdir -p ~/pKI/{rootca,subca,web}
-for d in rootca subca web; do mkdir -p ~/pKI/$d/{certs,csr,private}; done
-ls ~/pKI/*
-```
+ok() {
+    echo -e "${GREEN}[$(timestamp)] [OK] $*${RESET}"
+}
 
-Why: `certs` = certificates, `csr` = signing requests, `private` = private keys. One set per authority avoids mixing keys.
+warn() {
+    echo -e "${YELLOW}[$(timestamp)] [WARN] $*${RESET}"
+}
 
-Check: each of the three folders contains `certs csr private`.
+bad() {
+    echo -e "${RED}[$(timestamp)] [FAIL] $*${RESET}"
+    FAILED=1
+}
 
----
+step() {
+    CURRENT_STEP=$((CURRENT_STEP + 1))
+    echo
+    echo -e "${CYAN}"
+    echo "================================================================"
+    echo " STEP $CURRENT_STEP/$TOTAL_STEPS : $*"
+    echo "================================================================"
+    echo -e "${RESET}"
+}
 
-## Step 2: Root CA
+# =============================================================================
+# QUESTIONS
+# =============================================================================
 
-```bash
-cd ~/pKI/rootca
-openssl genrsa -out private/rootCA11.key 2048
-openssl req -x509 -new -nodes -key private/rootCA11.key -sha256 -days 3650 -out certs/rootCA11.crt
-```
+detect_ip() {
+    local ip
 
-Prompts (use these):
+    ip="$(ip -4 route get 1.1.1.1 2>/dev/null |
+        awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}' || true)"
 
-```
-Country Name:        IN
-State:               MH
-Locality:            Pune
-Organization:        CDAC
-Organizational Unit: ACTS
-Common Name:         rootCA11
-Email:               <your email>
-```
+    if [[ -z "$ip" ]]; then
+        ip="$(ip -o -4 addr show scope global 2>/dev/null |
+            awk '$2 !~ /^(docker|br-|veth|virbr)/ {
+                split($4,a,"/");
+                print a[1];
+                exit
+            }' || true)"
+    fi
 
-Why: the root has no parent, so it is self-signed (`-x509`). `-nodes` = no key passphrase (lab only). The CN must differ for every certificate.
+    echo "$ip"
+}
 
-Check:
-```bash
-ls certs/ private/
-openssl x509 -in certs/rootCA11.crt -noout -subject -dates
-```
+valid_ip() {
+    local ip="$1"
+    local a b c d
 
----
+    [[ "$ip" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || return 1
 
-## Step 3: Sub CA
+    IFS=. read -r a b c d <<< "$ip"
 
-### 3a. Key and CSR
+    (( a <= 255 && b <= 255 && c <= 255 && d <= 255 ))
+}
 
-```bash
-cd ~/pKI/subca
-openssl genrsa -out private/subCA11.key 2048
-openssl req -new -key private/subCA11.key -out csr/subCA11.csr
-```
+valid_domain() {
+    local domain="$1"
 
-Same prompts as above, but **Common Name: `subCA11`**. At the "extra attributes" prompt, press Enter to skip (or enter anything, it is not used).
+    [[ "$domain" =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$ ]]
+}
 
-### 3b. Extension file
+html_escape() {
+    sed -e 's/\&/\&amp;/g' \
+        -e 's/</\&lt;/g' \
+        -e 's/>/\&gt;/g'
+}
 
-```bash
-cat > subca_ext.cnf << 'EOF'
+prompt() {
+    local __v=""
+
+    printf '%s [%s]: ' "$2" "$3" >&2
+    read -r __v || __v=""
+
+    printf -v "$1" '%s' "${__v:-$3}"
+}
+
+echo
+echo "=============================================================="
+echo " Private PKI + HTTPS website setup"
+echo "=============================================================="
+echo " This script will configure:"
+echo "  - Root CA"
+echo "  - Subordinate CA"
+echo "  - Website SSL certificate"
+echo "  - Apache HTTPS"
+echo "  - BIND9 DNS (optional)"
+echo "  - Windows client trust setup"
+echo "=============================================================="
+
+# ---- SERVER IP ---------------------------------------------------------------
+
+if [[ -z "${SERVER_IP:-}" ]]; then
+    DEF_IP="$(detect_ip)"
+
+    echo
+    echo "1) IP address of THIS Ubuntu VM."
+    echo "   Windows should be able to reach this address."
+
+    while true; do
+        prompt SERVER_IP "   IP" "$DEF_IP"
+
+        if valid_ip "$SERVER_IP"; then
+            break
+        fi
+
+        warn "'$SERVER_IP' is not a valid IPv4 address."
+        DEF_IP=""
+    done
+fi
+
+# ---- DOMAIN ------------------------------------------------------------------
+
+if [[ -z "${DOMAIN:-}" ]]; then
+    echo
+    echo "2) Domain name for the website."
+
+    while true; do
+        prompt DOMAIN "   Domain" "www.example.in"
+        DOMAIN="${DOMAIN,,}"
+
+        if valid_domain "$DOMAIN"; then
+            break
+        fi
+
+        warn "'$DOMAIN' is not a valid domain name."
+    done
+fi
+
+# ---- WEB CONTENT -------------------------------------------------------------
+
+if [[ -z "${WEB_CONTENT:-}" ]]; then
+
+    echo
+    echo "3) Web page content"
+    echo "   1) Simple page"
+    echo "   2) Paste HTML"
+    echo "   3) Use existing HTML file"
+
+    prompt CHOICE "   Choose 1, 2 or 3" "1"
+
+    case "$CHOICE" in
+
+        2)
+            echo
+            echo "Paste HTML below."
+            echo "Finish with a line containing only END."
+
+            WEB_CONTENT=""
+
+            while IFS= read -r line; do
+                [[ "$line" == "END" ]] && break
+                WEB_CONTENT+="$line"$'\n'
+            done
+
+            if [[ -z "${WEB_CONTENT//[[:space:]]/}" ]]; then
+                warn "No HTML entered. Using simple page."
+                CHOICE=1
+            fi
+            ;;
+
+        3)
+            while true; do
+                prompt HTML_PATH "   HTML file path" "index.html"
+                HTML_PATH="${HTML_PATH/#\~/$HOME}"
+
+                if [[ -f "$HTML_PATH" ]]; then
+                    WEB_CONTENT="$(cat "$HTML_PATH")"
+                    break
+                fi
+
+                warn "File '$HTML_PATH' not found."
+            done
+            ;;
+
+        *)
+            CHOICE=1
+            ;;
+    esac
+
+    if [[ "${CHOICE:-1}" == "1" ]]; then
+        prompt PAGE_TITLE "   Heading" "Welcome to ${DOMAIN}"
+        prompt PAGE_TEXT "   Message" "Served over HTTPS by Apache with a private PKI."
+
+        T="$(printf '%s' "$PAGE_TITLE" | html_escape)"
+        M="$(printf '%s' "$PAGE_TEXT" | html_escape)"
+
+        WEB_CONTENT="<!DOCTYPE html>
+<html>
+<head>
+<meta charset=\"utf-8\">
+<title>${T}</title>
+</head>
+<body>
+<h1>${T}</h1>
+<p>${M}</p>
+</body>
+</html>"
+    fi
+fi
+
+# =============================================================================
+# CONFIRM
+# =============================================================================
+
+echo
+echo "--------------------------------------------------------------"
+echo " IP       : $SERVER_IP"
+echo " Domain   : $DOMAIN"
+echo " Web page : $(printf '%s' "$WEB_CONTENT" | wc -l) line(s)"
+echo "--------------------------------------------------------------"
+
+printf '%s\n' "$WEB_CONTENT" | head -3 | cut -c1-90 | sed 's/^/   /'
+
+if [[ "${ASSUME_YES:-no}" != "yes" ]]; then
+    printf '\nContinue? [Y/n]: '
+    read -r GO || GO="y"
+
+    [[ "${GO:-y}" =~ ^[Nn] ]] && {
+        echo "Cancelled."
+        exit 0
+    }
+fi
+
+# =============================================================================
+# CONFIGURATION
+# =============================================================================
+
+C="${C:-IN}"
+ST="${ST:-MH}"
+L="${L:-Pune}"
+O="${O:-CDAC}"
+OU="${OU:-ACTS}"
+EMAIL="${EMAIL:-}"
+
+ROOT_CN="${ROOT_CN:-rootCA11}"
+SUB_CN="${SUB_CN:-subCA11}"
+
+WORK_DIR="${WORK_DIR:-}"
+KEY_BITS="${KEY_BITS:-2048}"
+
+ROOT_DAYS="${ROOT_DAYS:-3650}"
+SUB_DAYS="${SUB_DAYS:-1825}"
+SITE_DAYS="${SITE_DAYS:-365}"
+
+INSTALL_DNS="${INSTALL_DNS:-yes}"
+DNS_FORWARDER="${DNS_FORWARDER:-8.8.8.8}"
+
+INSTALL_SSH="${INSTALL_SSH:-yes}"
+ADD_LOCAL_HOSTS="${ADD_LOCAL_HOSTS:-yes}"
+
+FORCE="${FORCE:-no}"
+
+# =============================================================================
+# SANITY CHECKS
+# =============================================================================
+
+[[ -n "$SERVER_IP" ]] || {
+    echo "SERVER_IP is empty."
+    exit 1
+}
+
+valid_ip "$SERVER_IP" || {
+    echo "Invalid IPv4 address: $SERVER_IP"
+    exit 1
+}
+
+valid_domain "$DOMAIN" || {
+    echo "Invalid domain: $DOMAIN"
+    exit 1
+}
+
+IFACE="$(ip -o -4 addr show 2>/dev/null |
+    awk -v ip="$SERVER_IP" '{split($4,a,"/"); if(a[1]==ip){print $2; exit}}' || true)"
+
+if [[ "$IFACE" =~ ^(docker|br-|veth|virbr) ]] &&
+    [[ "${ALLOW_ANY_IP:-no}" != "yes" ]]; then
+
+    echo "SERVER_IP belongs to virtual interface '$IFACE'."
+    echo "Select your real LAN IP."
+    exit 1
+fi
+
+[[ -z "$IFACE" ]] && warn "$SERVER_IP is not assigned to a local interface."
+
+SUDO=""
+[[ $EUID -ne 0 ]] && SUDO="sudo"
+
+if [[ -z "$WORK_DIR" ]]; then
+    U="${SUDO_USER:-$(id -un)}"
+    WORK_DIR="$(getent passwd "$U" | cut -d: -f6)/pKI"
+fi
+
+[[ -n "$SUDO" ]] && {
+    sudo -v || {
+        echo "sudo is required."
+        exit 1
+    }
+}
+
+# =============================================================================
+# DERIVE NAMES
+# =============================================================================
+
+if [[ "$DOMAIN" == *.*.* ]]; then
+    ZONE="${DOMAIN#*.}"
+    HOST_LABEL="${DOMAIN%%.*}"
+else
+    ZONE="$DOMAIN"
+    HOST_LABEL="@"
+fi
+
+ALIAS=""
+[[ "$HOST_LABEL" == "www" ]] && ALIAS="$ZONE"
+
+SHORT="${ZONE%%.*}"
+
+SSL_DIR="/etc/ssl/$SHORT"
+WEB_ROOT="/var/www/$DOMAIN"
+CLIENT_DIR="$WORK_DIR/client"
+
+ROOT_DIR="$WORK_DIR/rootca"
+SUB_DIR="$WORK_DIR/subca"
+WEB_DIR="$WORK_DIR/web"
+
+ROOT_KEY="$ROOT_DIR/private/$ROOT_CN.key"
+ROOT_CRT="$ROOT_DIR/certs/$ROOT_CN.crt"
+
+SUB_KEY="$SUB_DIR/private/$SUB_CN.key"
+SUB_CRT="$SUB_DIR/certs/$SUB_CN.crt"
+SUB_CSR="$SUB_DIR/csr/$SUB_CN.csr"
+
+SITE_KEY="$WEB_DIR/private/$SHORT.key"
+SITE_CRT="$WEB_DIR/certs/$SHORT.crt"
+SITE_CSR="$WEB_DIR/csr/$SHORT.csr"
+
+FULLCHAIN="$WEB_DIR/certs/fullchain.crt"
+
+subj() {
+    local s="/C=$C/ST=$ST/L=$L/O=$O/OU=$OU/CN=$1"
+
+    if [[ -n "$EMAIL" ]]; then
+        s+="/emailAddress=$EMAIL"
+    fi
+
+    echo "$s"
+}
+
+echo
+echo "Domain      : $DOMAIN"
+echo "Zone        : $ZONE"
+echo "Server IP   : $SERVER_IP"
+echo "Work folder : $WORK_DIR"
+
+# =============================================================================
+# STEP 0: PACKAGE INSTALLATION
+# =============================================================================
+
+step "Installing packages"
+
+export DEBIAN_FRONTEND=noninteractive
+
+PKGS=(openssl apache2 curl ca-certificates)
+
+[[ "$INSTALL_DNS" == "yes" ]] && PKGS+=(bind9 dnsutils)
+[[ "$INSTALL_SSH" == "yes" ]] && PKGS+=(openssh-server)
+
+APT=(apt-get -o DPkg::Lock::Timeout=900)
+
+echo
+echo "Packages to install:"
+printf '  - %s\n' "${PKGS[@]}"
+
+log "Updating package repositories"
+
+$SUDO "${APT[@]}" update
+
+ok "Repository update completed"
+
+log "Installing packages"
+
+$SUDO "${APT[@]}" install \
+    -y \
+    -o Dpkg::Progress-Fancy=1 \
+    "${PKGS[@]}"
+
+log "Verifying packages"
+
+for pkg in "${PKGS[@]}"; do
+    if dpkg -s "$pkg" >/dev/null 2>&1; then
+        ok "$pkg installed"
+    else
+        bad "$pkg installation failed"
+    fi
+done
+
+ok "Package installation completed"
+
+# =============================================================================
+# STEP 1: DIRECTORY STRUCTURE
+# =============================================================================
+
+step "Creating PKI directories"
+
+for d in rootca subca web; do
+    mkdir -p "$WORK_DIR/$d"/{certs,csr,private}
+done
+
+mkdir -p "$CLIENT_DIR"
+
+chmod 700 \
+    "$ROOT_DIR/private" \
+    "$SUB_DIR/private" \
+    "$WEB_DIR/private"
+
+ok "PKI directory structure created"
+
+# =============================================================================
+# STEP 2: ROOT CA
+# =============================================================================
+
+step "Generating Root CA"
+
+if [[ ! -f "$ROOT_CRT" || "$FORCE" == "yes" ]]; then
+
+    log "Generating Root CA private key"
+
+    openssl genrsa -out "$ROOT_KEY" "$KEY_BITS" 2>/dev/null
+    chmod 600 "$ROOT_KEY"
+
+    log "Generating self-signed Root CA certificate"
+
+    openssl req -x509 -new -nodes \
+        -key "$ROOT_KEY" \
+        -sha256 \
+        -days "$ROOT_DAYS" \
+        -subj "$(subj "$ROOT_CN")" \
+        -addext "basicConstraints=critical,CA:TRUE" \
+        -addext "keyUsage=critical,keyCertSign,cRLSign" \
+        -addext "subjectKeyIdentifier=hash" \
+        -out "$ROOT_CRT"
+
+    ok "Root CA created: $ROOT_CRT"
+
+    FORCE_SUB=yes
+
+else
+    ok "Root CA already exists. Reusing."
+fi
+
+# =============================================================================
+# STEP 3: SUB CA
+# =============================================================================
+
+step "Generating Subordinate CA"
+
+if [[ ! -f "$SUB_CRT" || "$FORCE" == "yes" || "${FORCE_SUB:-no}" == "yes" ]]; then
+
+    log "Generating Sub CA private key"
+
+    openssl genrsa -out "$SUB_KEY" "$KEY_BITS" 2>/dev/null
+    chmod 600 "$SUB_KEY"
+
+    log "Generating Sub CA CSR"
+
+    openssl req -new \
+        -key "$SUB_KEY" \
+        -subj "$(subj "$SUB_CN")" \
+        -out "$SUB_CSR"
+
+    cat > "$SUB_DIR/subca_ext.cnf" <<EOF
 basicConstraints=critical,CA:TRUE,pathlen:0
 keyUsage=critical,keyCertSign,cRLSign
 subjectKeyIdentifier=hash
 authorityKeyIdentifier=keyid,issuer
 EOF
-ls
-```
 
-Why: `CA:TRUE` allows signing certificates. `pathlen:0` = it can sign websites but not create more CAs.
+    log "Signing Sub CA with Root CA"
 
-### 3c. Sign with the root
+    openssl x509 -req \
+        -in "$SUB_CSR" \
+        -CA "$ROOT_CRT" \
+        -CAkey "$ROOT_KEY" \
+        -CAcreateserial \
+        -out "$SUB_CRT" \
+        -days "$SUB_DAYS" \
+        -sha256 \
+        -extfile "$SUB_DIR/subca_ext.cnf"
 
-```bash
-openssl x509 -req -in csr/subCA11.csr \
-  -CA ../rootca/certs/rootCA11.crt -CAkey ../rootca/private/rootCA11.key \
-  -CAcreateserial -out certs/subCA11.crt -days 1825 -sha256 -extfile subca_ext.cnf
-```
+    ok "Sub CA created: $SUB_CRT"
 
-Check: output says `Certificate request self-signature ok`, and `ls certs/` shows `subCA11.crt`.
+    FORCE_SITE=yes
 
----
+else
+    ok "Sub CA already exists. Reusing."
+fi
 
-## Step 4: Website certificate
+# =============================================================================
+# STEP 4: WEBSITE CERTIFICATE
+# =============================================================================
 
-### 4a. Key and CSR
+step "Generating website certificate"
 
-```bash
-cd ~/pKI/web
-openssl genrsa -out private/boomshakalaka.key 2048
-openssl req -new -key private/boomshakalaka.key -out csr/boomshakalaka.csr
-```
+if [[ -f "$SITE_CRT" ]]; then
 
-**Common Name must be `www.boomshakalaka.in`.**
+    SAN="$(openssl x509 -in "$SITE_CRT" -noout -ext subjectAltName 2>/dev/null || true)"
 
-### 4b. Extension file (with SAN)
+    if ! grep -q "DNS:$DOMAIN" <<< "$SAN" ||
+       ! grep -q "IP Address:$SERVER_IP" <<< "$SAN"; then
 
-```bash
-cat > server_ext.cnf << 'EOF'
-basicConstraints=critical,CA:FALSE
-keyUsage=critical,digitalSignature,nonRepudiation,keyEncipherment,keyAgreement
-extendedKeyUsage=serverAuth,clientAuth,emailProtection
-subjectAltName=@alt_names
+        warn "Existing certificate does not match domain/IP."
+        FORCE_SITE=yes
+    fi
+fi
 
-[alt_names]
-DNS.1=www.boomshakalaka.in
-EOF
-```
+if [[ ! -f "$SITE_CRT" || "$FORCE" == "yes" || "${FORCE_SITE:-no}" == "yes" ]]; then
 
-Why: browsers check `subjectAltName`, not the CN. Without it you get a name-mismatch error.
+    log "Generating website private key"
 
-### 4c. Sign with the Sub CA
+    openssl genrsa -out "$SITE_KEY" "$KEY_BITS" 2>/dev/null
+    chmod 600 "$SITE_KEY"
 
-```bash
-openssl x509 -req -in csr/boomshakalaka.csr \
-  -CA ../subca/certs/subCA11.crt -CAkey ../subca/private/subCA11.key \
-  -CAcreateserial -out certs/boomshakalaka.crt -days 365 -sha256 -extfile server_ext.cnf
-```
+    log "Generating website CSR"
 
-### 4d. Full chain
+    openssl req -new \
+        -key "$SITE_KEY" \
+        -subj "$(subj "$DOMAIN")" \
+        -out "$SITE_CSR"
 
-```bash
-cat certs/boomshakalaka.crt ../subca/certs/subCA11.crt ../rootca/certs/rootCA11.crt > certs/fullchain.crt
-```
+    {
+        echo "basicConstraints=critical,CA:FALSE"
+        echo "keyUsage=critical,digitalSignature,keyEncipherment"
+        echo "extendedKeyUsage=serverAuth"
+        echo "subjectKeyIdentifier=hash"
+        echo "authorityKeyIdentifier=keyid,issuer"
+        echo "subjectAltName=@alt_names"
+        echo
+        echo "[alt_names]"
+        echo "DNS.1=$DOMAIN"
 
-Why: the server sends site cert + Sub CA (+ root) so the browser can build the chain. Order: site, sub CA, root.
+        n=2
+        [[ -n "$ALIAS" ]] && {
+            echo "DNS.$n=$ALIAS"
+            n=$((n+1))
+        }
 
-Check:
-```bash
-ls certs/
-openssl verify -CAfile ../rootca/certs/rootCA11.crt -untrusted ../subca/certs/subCA11.crt certs/boomshakalaka.crt
-```
-Expected: `certs/boomshakalaka.crt: OK`
+        echo "IP.1=$SERVER_IP"
+    } > "$WEB_DIR/server_ext.cnf"
 
----
+    log "Signing website certificate with Sub CA"
 
-## Step 5: DNS (BIND9)
+    openssl x509 -req \
+        -in "$SITE_CSR" \
+        -CA "$SUB_CRT" \
+        -CAkey "$SUB_KEY" \
+        -CAcreateserial \
+        -out "$SITE_CRT" \
+        -days "$SITE_DAYS" \
+        -sha256 \
+        -extfile "$WEB_DIR/server_ext.cnf"
 
-### 5a. Install
+    ok "Website certificate created: $SITE_CRT"
 
-```bash
-sudo apt update && sudo apt install -y bind9 dnsutils
-```
+else
+    ok "Website certificate already exists. Reusing."
+fi
 
-### 5b. Declare the zone
+log "Building certificate chain"
 
-```bash
-sudo nano /etc/bind/named.conf.local
-```
+cat "$SITE_CRT" "$SUB_CRT" > "$FULLCHAIN"
 
-Add:
+ok "Full chain created: $FULLCHAIN"
 
-```
-zone "boomshakalaka.in" {
+if openssl verify \
+    -CAfile "$ROOT_CRT" \
+    -untrusted "$SUB_CRT" \
+    "$SITE_CRT"; then
+
+    ok "Certificate chain verified"
+
+else
+    bad "Certificate chain verification failed"
+fi
+
+# =============================================================================
+# STEP 5: DNS
+# =============================================================================
+
+step "Configuring DNS"
+
+if [[ "$INSTALL_DNS" == "yes" ]]; then
+
+    ZONE_FILE="/etc/bind/db.$ZONE"
+
+    log "Configuring BIND9 zone: $ZONE"
+
+    if ! grep -q "zone \"$ZONE\"" /etc/bind/named.conf.local; then
+
+        $SUDO tee -a /etc/bind/named.conf.local >/dev/null <<EOF
+
+zone "$ZONE" {
     type master;
-    file "/etc/bind/db.boomshakalaka.local";
+    file "$ZONE_FILE";
 };
-```
-
-### 5c. Zone file
-
-```bash
-sudo cp /etc/bind/db.local /etc/bind/db.boomshakalaka.local
-sudo tee /etc/bind/db.boomshakalaka.local > /dev/null << 'EOF'
-$TTL    604800
-@   IN  SOA boomshakalaka.in. root.boomshakalaka.in. (
-            3        ; Serial
-            604800   ; Refresh
-            86400    ; Retry
-            2419200  ; Expire
-            604800 ) ; Negative Cache TTL
-;
-@    IN  NS   ns.boomshakalaka.in.
-@    IN  A    192.168.1.11
-ns   IN  A    192.168.1.11
-www  IN  A    192.168.1.11
 EOF
-```
 
-Why: maps names to your server IP. The `www` record is required for `www.boomshakalaka.in`. Increase the Serial every time you edit this file.
+        ok "Zone declaration added"
 
-### 5d. Options file
+    else
+        ok "Zone declaration already exists"
+    fi
 
-```bash
-sudo nano /etc/bind/named.conf.options
-```
+    SERIAL="$(date +%Y%m%d%H)"
 
-Content:
+    {
+        echo "\$TTL    604800"
+        echo "@   IN  SOA ns.$ZONE. root.$ZONE. ("
+        echo "            $SERIAL"
+        echo "            604800"
+        echo "            86400"
+        echo "            2419200"
+        echo "            604800 )"
+        echo ";"
+        echo "@    IN  NS   ns.$ZONE."
+        echo "@    IN  A    $SERVER_IP"
+        echo "ns   IN  A    $SERVER_IP"
 
-```
+        [[ "$HOST_LABEL" != "@" && "$HOST_LABEL" != "ns" ]] &&
+            echo "$HOST_LABEL  IN  A    $SERVER_IP"
+
+    } | $SUDO tee "$ZONE_FILE" >/dev/null
+
+    if [[ -f /etc/bind/named.conf.options &&
+          ! -f /etc/bind/named.conf.options.orig ]]; then
+
+        $SUDO cp /etc/bind/named.conf.options \
+            /etc/bind/named.conf.options.orig
+    fi
+
+    $SUDO tee /etc/bind/named.conf.options >/dev/null <<EOF
 options {
-        directory "/var/cache/bind";
-        forwarders { 8.8.8.8; };
-        dnssec-validation auto;
-        listen-on-v6 { any; };
+    directory "/var/cache/bind";
+    forwarders { $DNS_FORWARDER; };
+    dnssec-validation auto;
+    listen-on-v6 { any; };
+    allow-query { any; };
 };
-```
+EOF
 
-nano keys: `Ctrl+O`, `Enter` (save), `Ctrl+X` (exit). Quit without saving: `Ctrl+X`, then `N`.
+    log "Checking BIND configuration"
 
-### 5e. Validate and restart
+    $SUDO named-checkconf
+    ok "named-checkconf passed"
 
-```bash
-sudo named-checkconf
-sudo named-checkzone boomshakalaka.in /etc/bind/db.boomshakalaka.local
-sudo systemctl restart bind9
-dig @127.0.0.1 www.boomshakalaka.in +short
-```
+    $SUDO named-checkzone "$ZONE" "$ZONE_FILE"
+    ok "DNS zone validated"
 
-Expected: `192.168.1.11`
+  log "Enabling BIND9 service"
 
----
+$SUDO systemctl enable named.service
 
-## Step 6: Apache HTTPS
+ok "BIND9 enabled at boot"
 
-### 6a. Install Apache and test page
+log "Restarting BIND9"
 
-```bash
-sudo apt install -y apache2
-echo "<h1>Welcome to boomshakalaka.in</h1>" | sudo tee /var/www/html/index.html
-```
+$SUDO systemctl restart named.service
 
-### 6b. Copy certificate files
+ok "BIND9 restarted successfully"
 
-```bash
-mkdir -p ~/certs
-cp ~/pKI/rootca/certs/rootCA11.crt ~/pKI/web/certs/fullchain.crt ~/pKI/web/private/boomshakalaka.key ~/certs/
-ls -l ~/certs
-```
+    sleep 2
 
-Check: three files listed.
+    DIG="$(dig @127.0.0.1 "$DOMAIN" +short +time=3 +tries=1 2>/dev/null |
+        head -1 || true)"
 
-### 6c. Virtual host
+    if [[ "$DIG" == "$SERVER_IP" ]]; then
+        ok "DNS resolution: $DOMAIN -> $DIG"
+    else
+        bad "DNS returned '${DIG:-nothing}', expected $SERVER_IP"
+    fi
 
-```bash
-sudo tee /etc/apache2/sites-available/boomshakalaka-ssl.conf > /dev/null << 'EOF'
+else
+    log "DNS installation skipped"
+fi
+
+# =============================================================================
+# STEP 6: APACHE HTTPS
+# =============================================================================
+
+step "Configuring Apache HTTPS"
+
+log "Creating SSL and website directories"
+
+$SUDO mkdir -p "$SSL_DIR" "$WEB_ROOT"
+
+$SUDO cp "$FULLCHAIN" "$SSL_DIR/fullchain.crt"
+$SUDO cp "$SITE_KEY" "$SSL_DIR/$SHORT.key"
+
+$SUDO chown root:root \
+    "$SSL_DIR/fullchain.crt" \
+    "$SSL_DIR/$SHORT.key"
+
+$SUDO chmod 644 "$SSL_DIR/fullchain.crt"
+$SUDO chmod 600 "$SSL_DIR/$SHORT.key"
+
+ok "Certificate files installed"
+
+log "Writing website content"
+
+printf '%s\n' "$WEB_CONTENT" |
+    $SUDO tee "$WEB_ROOT/index.html" >/dev/null
+
+ok "Website created: $WEB_ROOT/index.html"
+
+ALIAS_LINE=""
+[[ -n "$ALIAS" ]] && ALIAS_LINE="ServerAlias $ALIAS"
+
+log "Creating Apache virtual host"
+
+$SUDO tee "/etc/apache2/sites-available/$SHORT-ssl.conf" >/dev/null <<EOF
+<VirtualHost *:80>
+    ServerName $DOMAIN
+    $ALIAS_LINE
+    Redirect permanent / https://$DOMAIN/
+</VirtualHost>
+
 <VirtualHost *:443>
-    ServerName www.boomshakalaka.in
-    ServerAlias boomshakalaka.in
-    DocumentRoot /var/www/html
+    ServerName $DOMAIN
+    $ALIAS_LINE
+    DocumentRoot $WEB_ROOT
 
     SSLEngine on
-    SSLCertificateFile    /home/sarfaraz/certs/fullchain.crt
-    SSLCertificateKeyFile /home/sarfaraz/certs/boomshakalaka.key
+    SSLProtocol -all +TLSv1.2 +TLSv1.3
+    SSLCertificateFile    $SSL_DIR/fullchain.crt
+    SSLCertificateKeyFile $SSL_DIR/$SHORT.key
+
+    ErrorLog  \${APACHE_LOG_DIR}/$SHORT-error.log
+    CustomLog \${APACHE_LOG_DIR}/$SHORT-access.log combined
 </VirtualHost>
 EOF
-```
 
-Why: port 443 = HTTPS. The cert file is the full chain; the key file is the private key of the site certificate.
+log "Configuring Apache server name"
 
-### 6d. Enable and restart
+echo "ServerName $DOMAIN" |
+    $SUDO tee /etc/apache2/conf-available/servername.conf >/dev/null
 
-```bash
-sudo a2enmod ssl
-sudo a2ensite boomshakalaka-ssl
-sudo apache2ctl configtest
-sudo systemctl restart apache2
-sudo systemctl status apache2 --no-pager
-```
+$SUDO a2enconf servername >/dev/null
+$SUDO a2enmod ssl rewrite >/dev/null
+$SUDO a2ensite "$SHORT-ssl" >/dev/null
 
-Expected: `Syntax OK` and `active (running)`.
+# Disable old sites with missing SSL files
 
-### 6e. If Apache cannot read the files, use /etc/ssl
+log "Checking for broken enabled SSL sites"
 
-```bash
-sudo mkdir -p /etc/ssl/boomshakalaka
-sudo cp ~/certs/fullchain.crt ~/certs/boomshakalaka.key /etc/ssl/boomshakalaka/
-sudo chmod 600 /etc/ssl/boomshakalaka/boomshakalaka.key
-sudo sed -i 's#/home/sarfaraz/certs/#/etc/ssl/boomshakalaka/#g' /etc/apache2/sites-available/boomshakalaka-ssl.conf
-sudo apache2ctl configtest && sudo systemctl restart apache2
-```
+for f in /etc/apache2/sites-enabled/*.conf; do
 
-### 6f. Local test on Ubuntu
+    [[ -e "$f" || -L "$f" ]] || continue
 
-```bash
-curl -v --cacert ~/certs/rootCA11.crt --resolve www.boomshakalaka.in:443:127.0.0.1 https://www.boomshakalaka.in
-```
+    name="$(basename "$f" .conf)"
+    [[ "$name" == "$SHORT-ssl" ]] && continue
 
-Expected: `SSL certificate verify ok` and the welcome page.
+    broken=no
 
----
+    while read -r _ p; do
 
-## Step 7: Windows 11 client
+        p="${p//\"/}"
 
-### 7a. Copy `rootCA11.crt` to Windows
+        if [[ -n "$p" && ! -s "$p" ]]; then
+            broken=yes
+        fi
 
-Use WinSCP: protocol SFTP, host `192.168.1.11`, port `22`, user `sarfaraz`. Download `/home/sarfaraz/certs/rootCA11.crt`.
+    done < <(grep -hE '^[[:space:]]*SSLCertificate(Key)?File' \
+        "$f" 2>/dev/null || true)
 
-Or from Windows PowerShell:
+    if [[ "$broken" == "yes" ]]; then
 
-```powershell
-scp sarfaraz@192.168.1.11:/home/sarfaraz/certs/rootCA11.crt .
-```
+        $SUDO a2dissite "$name" >/dev/null
 
-### 7b. Trust the root
+        warn "Disabled old site '$name' because its SSL file is missing"
+    fi
+done
 
-1. `Win+R`, run `certmgr.msc`
-2. Right-click **Trusted Root Certification Authorities** → **All Tasks** → **Import**
-3. Select `rootCA11.crt`, store: **Trusted Root Certification Authorities**
-4. Accept the security warning
+log "Testing Apache configuration"
 
-Why: Windows then trusts everything chained to your root. Never copy or import any `.key` file.
+$SUDO apache2ctl configtest
 
-### 7c. Hosts file
+ok "Apache configuration valid"
 
-1. Open Notepad **as Administrator**
-2. File → Open → `C:\Windows\System32\drivers\etc\hosts` (set filter to **All Files**)
-3. Add at the end and save:
+log "Enabling Apache service"
 
-```
-192.168.1.11   www.boomshakalaka.in
-```
+$SUDO systemctl enable apache2 >/dev/null
+$SUDO systemctl restart apache2
 
-Check from Windows:
-```
-ping 192.168.1.11
-ping www.boomshakalaka.in
-```
+ok "Apache restarted successfully"
 
----
+# =============================================================================
+# FIREWALL
+# =============================================================================
 
-## Step 8: Final test
+log "Checking UFW firewall"
 
-Restart the browser, open `https://www.boomshakalaka.in`.
-Expected: padlock and "Welcome to boomshakalaka.in".
+if command -v ufw >/dev/null 2>&1 &&
+   $SUDO ufw status 2>/dev/null | grep -q "Status: active"; then
 
-Server-side verification:
+    $SUDO ufw allow 80/tcp >/dev/null
+    $SUDO ufw allow 443/tcp >/dev/null
 
-```bash
-openssl s_client -connect www.boomshakalaka.in:443 -CAfile ~/certs/rootCA11.crt </dev/null | grep -E "Verify return|subject|issuer"
-```
+    [[ "$INSTALL_DNS" == "yes" ]] &&
+        $SUDO ufw allow 53 >/dev/null
 
----
+    [[ "$INSTALL_SSH" == "yes" ]] &&
+        $SUDO ufw allow 22/tcp >/dev/null
 
-## Troubleshooting
+    ok "UFW rules updated"
 
-| Problem | Fix |
-|---------|-----|
-| `Can't open "subca_ext.cnf"` | Create the file in the folder you run the command from (Step 3b) |
-| `SSLCertificateFile ... does not exist` | Wrong username in path. Use `/home/sarfaraz/...` and re-run Step 6b |
-| Name mismatch in browser | SAN missing (Step 4b) or URL is not `www.boomshakalaka.in`. Re-issue the cert |
-| "Not secure" / untrusted | Root not in Trusted Root store; restart browser |
-| Site not reachable from Windows | Wrong IP (use `hostname -I`, not Docker `172.x` IPs); check `ping`; `sudo ufw allow 443` if firewall is on |
-| Apache fails to start | `sudo apache2ctl configtest`; check cert/key paths and that the key matches the cert |
-| Key and cert mismatch check | `openssl x509 -noout -modulus -in ~/pKI/web/certs/boomshakalaka.crt \| md5sum` and `openssl rsa -noout -modulus -in ~/pKI/web/private/boomshakalaka.key \| md5sum` must match |
-| DNS returns nothing | Run `named-checkzone`; confirm the `www` record; restart bind9 |
-| Changed the IP | Edit zone file, increase Serial, restart bind9, update Windows hosts file |
+else
+    warn "UFW inactive or not installed. No UFW changes made."
+fi
+
+# =============================================================================
+# LOCAL HOSTS
+# =============================================================================
+
+log "Configuring local hosts entry"
+
+if [[ "$ADD_LOCAL_HOSTS" == "yes" ]] &&
+   ! grep -qE "[[:space:]]$DOMAIN([[:space:]]|$)" /etc/hosts; then
+
+    echo "127.0.0.1   $DOMAIN" |
+        $SUDO tee -a /etc/hosts >/dev/null
+
+    ok "Local hosts entry added"
+
+else
+    ok "Local hosts entry skipped or already present"
+fi
+
+# =============================================================================
+# STEP 7: WINDOWS CLIENT FILES
+# =============================================================================
+
+step "Preparing Windows client files"
+
+cp "$ROOT_CRT" "$CLIENT_DIR/$ROOT_CN.crt"
+
+cat > "$CLIENT_DIR/windows_setup.ps1" <<'EOF'
+# Run PowerShell AS ADMINISTRATOR
+
+$ErrorActionPreference = "Stop"
+
+$ip     = "@@IP@@"
+$domain = "@@DOMAIN@@"
+$crt    = Join-Path $PSScriptRoot "@@ROOT@@.crt"
+
+certutil -addstore -f Root $crt | Out-Null
+
+Write-Host "Root CA imported into Trusted Root Certification Authorities."
+
+$hosts = "$env:SystemRoot\System32\drivers\etc\hosts"
+
+if (-not (Select-String -Path $hosts -Pattern ([regex]::Escape($domain)) -Quiet)) {
+
+    Add-Content -Path $hosts -Value "`r`n$ip   $domain"
+
+    Write-Host "Added hosts entry: $ip $domain"
+}
+
+ipconfig /flushdns | Out-Null
+
+Write-Host "Done. Restart browser and open https://$domain"
+EOF
+
+sed -i "s|@@IP@@|$SERVER_IP|; s|@@DOMAIN@@|$DOMAIN|; s|@@ROOT@@|$ROOT_CN|" \
+    "$CLIENT_DIR/windows_setup.ps1"
+
+ok "Windows client files created"
+ok "$CLIENT_DIR/$ROOT_CN.crt"
+ok "$CLIENT_DIR/windows_setup.ps1"
+
+# =============================================================================
+# STEP 8: TESTS
+# =============================================================================
+
+step "Running final tests"
+
+# ---- Key / certificate matching ----------------------------------------------
+
+log "Checking website private key"
+
+A="$(openssl x509 -in "$SITE_CRT" -noout -pubkey |
+    openssl md5)"
+
+B="$(openssl pkey -in "$SITE_KEY" -pubout |
+    openssl md5)"
+
+if [[ "$A" == "$B" ]]; then
+    ok "Private key matches certificate"
+else
+    bad "Private key does not match certificate"
+fi
+
+# ---- HTTPS curl ---------------------------------------------------------------
+
+log "Testing HTTPS with curl"
+
+CODE="$(curl -sS \
+    --max-time 10 \
+    -o /dev/null \
+    -w '%{http_code}' \
+    --cacert "$ROOT_CRT" \
+    --resolve "$DOMAIN:443:127.0.0.1" \
+    "https://$DOMAIN/" 2>&1 || true)"
+
+if [[ "$CODE" == "200" ]]; then
+    ok "HTTPS returned HTTP 200"
+else
+    bad "HTTPS test failed: $CODE"
+fi
+
+# ---- OpenSSL verification -----------------------------------------------------
+
+log "Testing TLS certificate verification"
+
+VR="$(echo |
+    openssl s_client \
+        -connect 127.0.0.1:443 \
+        -servername "$DOMAIN" \
+        -CAfile "$ROOT_CRT" \
+        2>/dev/null |
+    grep -E "Verify return code" || true)"
+
+if [[ "$VR" == *"0 (ok)"* ]]; then
+    ok "OpenSSL verification: $VR"
+else
+    bad "OpenSSL verification: ${VR:-no result}"
+fi
+
+# =============================================================================
+# FINAL SUMMARY
+# =============================================================================
+
+echo
+echo "================================================================"
+echo " INSTALLATION SUMMARY"
+echo "================================================================"
+
+if [[ $FAILED -eq 0 ]]; then
+
+    echo -e "${GREEN}"
+    echo " ALL DONE. SERVER SIDE IS WORKING."
+    echo -e "${RESET}"
+
+else
+
+    echo -e "${YELLOW}"
+    echo " FINISHED WITH FAILED CHECKS."
+    echo " Review the output above."
+    echo -e "${RESET}"
+
+fi
+
+echo
+echo "Server IP      : $SERVER_IP"
+echo "Website        : https://$DOMAIN"
+echo "Certificate    : $SITE_CRT"
+echo "Root CA        : $ROOT_CRT"
+echo "Web root       : $WEB_ROOT"
+echo "Client folder  : $CLIENT_DIR"
+
+cat <<EOF
+
+--------------------- NEXT: ON WINDOWS ---------------------
+
+1) Copy the client files from Ubuntu to Windows using SCP:
+
+   scp $(id -un)@$SERVER_IP:$CLIENT_DIR/$ROOT_CN.crt .
+   scp $(id -un)@$SERVER_IP:$CLIENT_DIR/windows_setup.ps1 .
+
+2) Open PowerShell AS ADMINISTRATOR in the folder containing
+   the downloaded files.
+
+3) Run:
+
+   powershell -ExecutionPolicy Bypass -File .\\windows_setup.ps1
+
+   This imports the Root CA and adds the domain to the hosts file.
+
+4) Restart your browser.
+
+5) Open:
+
+   https://$DOMAIN
+
+----------------------------------------------------------
+
+Notes:
+
+- VM networking should be Bridged so Windows can reach the VM.
+- Only the Root CA certificate (.crt) is copied to Windows.
+- NEVER copy private .key files to Windows.
+- Firefox may require importing the Root CA separately.
+- Change the website by editing:
+  $WEB_ROOT/index.html
+
+- Site certificate validity: $SITE_DAYS days.
+
+----------------------------------------------------------
+EOF
+
+exit "$FAILED"
