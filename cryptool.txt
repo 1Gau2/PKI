@@ -1,0 +1,239 @@
+CRYPTOGRAPHY PRACTICAL EXAMINATION – CRYPTOOL
+Course: PGCP-ITISS
+Software: CrypTool
+Platform: CentOS / RHEL
+Practical 1: Caesar Cipher Encryption and Decryption
+Aim: To perform encryption and decryption using the Caesar Cipher algorithm.
+
+Procedure:
+1. Open CrypTool.
+2. Click File → New.
+3. Enter the plaintext: WELCOME TO DITISS.
+4. Click Encrypt/Decrypt.
+5. Select Symmetric (classic) → Caesar / ROT-13.
+6. Enter encryption key as 3.
+7. Select Encrypt and click OK.
+8. Observe the generated ciphertext.
+9. Select the ciphertext window.
+10. Again navigate to Encrypt/Decrypt → Symmetric (classic) → Caesar / ROT-13.
+11. Enter the same key: 3.
+12. Select Decrypt and click OK.
+13. Observe the decrypted message.
+Expected Output:
+
+Plaintext: WELCOME TO DITISS
+
+Ciphertext: ZHOFRPH WR GLWLVV
+
+Decrypted Text: WELCOME TO DITISS
+
+Result: Caesar Cipher encryption and decryption performed successfully.
+
+Practical 2: Vigenère Cipher Encryption and Decryption
+Aim: To perform encryption and decryption using the Vigenère Cipher algorithm.
+
+Procedure:
+1. Open CrypTool.
+2. Click File → New.
+3. Enter the following plaintext:
+   Cryptography is an important part of information security. It protects sensitive information from unauthorized access. Encryption converts readable data into unreadable data.
+4. Click Encrypt/Decrypt.
+5. Select Symmetric (classic) → Vigenère.
+6. Enter the encryption key: CDAC.
+7. Select Encrypt and click OK.
+8. Observe and record the generated ciphertext.
+9. Select the ciphertext window.
+10. Navigate to Encrypt/Decrypt → Symmetric (classic) → Vigenère.
+11. Enter the same key: CDAC.
+12. Select Decrypt and click OK.
+13. Verify that the original plaintext is recovered.
+Result: Vigenère Cipher encryption and decryption performed successfully.
+
+Practical 3: Frequency Analysis and Breaking Caesar Cipher
+Aim: To analyze ciphertext using frequency analysis and recover the original plaintext.
+
+Procedure:
+1. Open CrypTool.
+2. Click File → New.
+3. Enter a long English paragraph.
+4. Navigate to Encrypt/Decrypt → Symmetric (classic) → Caesar / ROT-13.
+5. Enter the key: 3.
+6. Click Encrypt.
+7. Select the generated ciphertext window.
+8. Navigate to Analysis → Tools for Analysis → Histogram.
+9. Observe the frequency distribution of alphabet characters.
+10. Identify the most frequently occurring character.
+11. Compare the most frequent ciphertext character with the English letter E.
+12. Estimate the encryption key by calculating the shift.
+13. Select the ciphertext window again.
+14. Navigate to Analysis → Symmetric Encryption (classic) → Ciphertext only → Caesar.
+15. Start the automatic analysis.
+16. Observe the possible plaintext results.
+17. Identify and record the correct plaintext and encryption key.
+Vigenère Cipher Analysis:
+18. Create a new document.
+19. Enter a long English paragraph.
+20. Encrypt it using Vigenère with key CDAC.
+21. Select the ciphertext window.
+22. Navigate to Analysis → Symmetric Encryption (classic) → Ciphertext only → Vigenère.
+23. Start the analysis.
+24. Observe the recovered key and plaintext.
+Result: Frequency analysis and automatic ciphertext analysis performed successfully.
+
+Practical 4: Hash Generation and Avalanche Effect
+Aim: To generate a SHA-256 hash and demonstrate the avalanche effect.
+
+Procedure:
+1. Open CrypTool.
+2. Click File → New.
+3. Enter the text: Welcome to DITISS.
+4. Navigate to Indiv. Procedures → Hash → Hash Demonstration.
+5. Select the SHA-256 algorithm.
+6. Generate the hash value.
+7. Record the generated hash.
+8. Return to the original document.
+9. Change the text to: Welcome to DITISs.
+10. Generate the SHA-256 hash again.
+11. Record the second hash value.
+12. Compare both hash values.
+13. Observe that even a single-character change produces a significantly different hash.
+Result: SHA-256 hash generation and avalanche effect demonstrated successfully.
+
+Practical 5: AES Encryption, Decryption and Visualization
+Aim: To perform AES encryption and decryption and understand its internal operations.
+
+Part A: AES Encryption
+1. Open CrypTool.
+2. Click File → New.
+3. Enter the message: This is my secret DITISS message.
+4. Navigate to Encrypt/Decrypt → Symmetric (modern) → Rijndael (AES).
+5. Select AES-128 if the key-length option is available.
+6. Enter a valid 128-bit hexadecimal key:
+   00112233445566778899AABBCCDDEEFF
+7. Select the encryption operation.
+8. Click Encrypt or OK.
+9. Observe the generated ciphertext.
+10. Record the ciphertext.
+Part B: AES Decryption
+11. Select the ciphertext window.
+12. Navigate to Encrypt/Decrypt → Symmetric (modern) → Rijndael (AES).
+13. Enter the same encryption key.
+14. Select the Decrypt operation.
+15. Click Decrypt or OK.
+16. Observe the decrypted message.
+17. Verify that the original plaintext is recovered.
+Part C: AES Visualization
+18. Navigate to Indiv. Procedures → Visualization of Algorithms → AES → Rijndael Animation.
+19. Start the AES animation.
+20. Observe the SubBytes operation.
+21. Observe the ShiftRows operation.
+22. Observe the MixColumns operation.
+23. Observe the AddRoundKey operation.
+24. Continue through the AES encryption rounds.
+25. Record the purpose of each operation.
+Result: AES encryption, decryption and algorithm visualization performed successfully.
+
+Practical 6: RSA Key Generation and Encryption
+Aim: To generate RSA public and private keys and perform encryption and decryption.
+
+Procedure:
+1. Open CrypTool.
+2. Navigate to Indiv. Procedures → RSA Cryptosystem → RSA Demonstration.
+3. Locate the prime number input fields.
+4. Enter the first prime number: p = 11.
+5. Enter the second prime number: q = 13.
+6. Click Generate.
+7. Observe the generated RSA key parameters.
+8. Record the public key (n, e) and private key d.
+9. Verify the modulus:
+   n = p × q = 11 × 13 = 143.
+
+10. Calculate Euler's totient:
+
+    φ(n) = (p − 1) × (q − 1) = 120.
+11. Enter a small numeric plaintext, such as 9, if the demonstration requires numeric input.
+12. Select the public key.
+13. Click Encrypt.
+14. Record the generated ciphertext.
+15. Select the private key.
+16. Click Decrypt.
+17. Observe the decrypted plaintext.
+18. Verify that the original message is recovered.
+Result: RSA key generation, encryption and decryption performed successfully.
+
+Practical 7: Digital Signature Generation and Verification
+Aim: To generate and verify a digital signature using SHA-256 and RSA.
+
+Procedure:
+
+Part A: Digital Signature Generation
+1. Open CrypTool.
+2. Click File → New.
+3. Enter the message: Approved by DITISS.
+4. Navigate to Digital Signatures/PKI → Sign Message.
+5. Select SHA-256 as the hash algorithm.
+6. Select RSA as the signing method.
+7. Select an existing RSA key pair or generate a new key pair.
+8. Select the private key for signing.
+9. Click Sign.
+10. Observe the generated digital signature.
+11. Save the signed document and signature information.
+Part B: Digital Signature Verification
+12. Navigate to Digital Signatures/PKI → Extract Signature.
+13. Select the signed document.
+14. Select the corresponding public key.
+15. Click Verify.
+16. Observe the verification result.
+17. Confirm that the original document passes verification.
+Part C: Verification of Modified Message
+18. Open the original message.
+19. Change one character:
+    Original: Approved by DITISS.
+
+    Modified: Approved by DITISs.
+20. Save the modified document separately.
+21. Open the signature verification option again.
+22. Select the modified document.
+23. Use the original digital signature.
+24. Select the corresponding public key.
+25. Click Verify.
+26. Observe the verification failure.
+Result: Digital signature generation and verification performed successfully. Modification of the signed message resulted in verification failure.
+
+Practical 8: Diffie-Hellman Key Exchange
+Aim: To establish a common secret key between two parties using the Diffie-Hellman key exchange algorithm.
+
+Procedure:
+1. Open CrypTool.
+2. Navigate to Indiv. Procedures → Protocols → Diffie-Hellman Demonstration.
+3. Locate the public parameter fields.
+4. Enter the prime number: p = 23.
+5. Enter the generator: g = 5.
+6. Enter Alice's private key: a = 6.
+7. Enter Bob's private key: b = 15.
+8. Calculate Alice's public value:
+   A = g^a mod p
+
+   A = 5^6 mod 23 = 8.
+
+9. Calculate Bob's public value:
+
+   B = g^b mod p
+
+   B = 5^15 mod 23 = 19.
+10. Observe both public values.
+11. Exchange Alice's public value A = 8 with Bob.
+12. Exchange Bob's public value B = 19 with Alice.
+13. Calculate Alice's shared secret:
+    KA = B^a mod p
+
+    KA = 19^6 mod 23 = 2.
+
+14. Calculate Bob's shared secret:
+
+    KB = A^b mod p
+
+    KB = 8^15 mod 23 = 2.
+15. Compare both shared secret values.
+16. Verify that Alice and Bob obtain the same shared secret.
+Result: Diffie-Hellman key exchange performed successfully, and both parties generated the same shared secret.
