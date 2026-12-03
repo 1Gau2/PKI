@@ -1,356 +1,190 @@
-# Private PKI + HTTPS Website (OpenSSL, BIND9, Apache)
+# Apache HTTPS Setup with a Private CA (Ubuntu on WSL)
 
-Chain of trust:
+Host a website over HTTPS using Apache2 on Ubuntu (WSL), with certificates issued by a private Certificate Authority created in **XCA**. The site is served at `https://www.gaurav.com` and is trusted by both WSL (`curl`) and the Windows browser.
 
-```
-rootCA11 (self-signed, trusted by Windows)
-   └── subCA11 (signed by root)
-          └── www.boomshakalaka.in (signed by subCA, used by Apache)
-```
-
-**Your values** (change if different):
+## Overview
 
 | Item | Value |
 |------|-------|
-| Ubuntu user | `sarfaraz` |
-| Server IP | `192.168.1.11` (check: `hostname -I`) |
-| Domain | `www.boomshakalaka.in` |
-| Work folder | `~/pKI` |
+| OS | Ubuntu (WSL on Windows) |
+| Web server | Apache2 |
+| Domain | `www.gaurav.com`, `gaurav.com` |
+| Web root | `/var/www/gaurav` |
+| Certificate store | `/etc/ssl/gaurav/` |
+| Virtual host file | `/etc/apache2/sites-available/gaurav.conf` |
+| CA tool | XCA |
 
-Do the steps **in order**. After each step, run the check command before moving on.
+## Certificate files used
 
----
+| File | Purpose |
+|------|---------|
+| `root.crt` | Root CA certificate (must be trusted by clients) |
+| `sub.crt` | Intermediate (sub) CA certificate |
+| `server.crt` | Server certificate for `www.gaurav.com` |
+| `server.pem` → `server.key` | Server private key (renamed) |
+| `fullchain.crt` | `server.crt` + `sub.crt` combined |
 
-## Step 1: Folder structure
-
-```bash
-mkdir -p ~/pKI/{rootca,subca,web}
-for d in rootca subca web; do mkdir -p ~/pKI/$d/{certs,csr,private}; done
-ls ~/pKI/*
-```
-
-Why: `certs` = certificates, `csr` = signing requests, `private` = private keys. One set per authority avoids mixing keys.
-
-Check: each of the three folders contains `certs csr private`.
-
----
-
-## Step 2: Root CA
-
-```bash
-cd ~/pKI/rootca
-openssl genrsa -out private/rootCA11.key 2048
-openssl req -x509 -new -nodes -key private/rootCA11.key -sha256 -days 3650 -out certs/rootCA11.crt
-```
-
-Prompts (use these):
-
-```
-Country Name:        IN
-State:               MH
-Locality:            Pune
-Organization:        CDAC
-Organizational Unit: ACTS
-Common Name:         rootCA11
-Email:               <your email>
-```
-
-Why: the root has no parent, so it is self-signed (`-x509`). `-nodes` = no key passphrase (lab only). The CN must differ for every certificate.
-
-Check:
-```bash
-ls certs/ private/
-openssl x509 -in certs/rootCA11.crt -noout -subject -dates
-```
+> **Note:** When creating the server certificate in XCA, add both `www.gaurav.com` and `gaurav.com` under **Subject Alternative Name (SAN)**. Without SAN, Chrome and Edge show a warning even if the CA is trusted.
 
 ---
 
-## Step 3: Sub CA
-
-### 3a. Key and CSR
+## 1. Install packages
 
 ```bash
-cd ~/pKI/subca
-openssl genrsa -out private/subCA11.key 2048
-openssl req -new -key private/subCA11.key -out csr/subCA11.csr
+sudo apt update
+sudo apt install xca apache2 openssl openssh-server -y
+sudo systemctl enable --now apache2
+sudo systemctl enable --now ssh
 ```
 
-Same prompts as above, but **Common Name: `subCA11`**. At the "extra attributes" prompt, press Enter to skip (or enter anything, it is not used).
-
-### 3b. Extension file
+## 2. Configure the firewall (firewalld)
 
 ```bash
-cat > subca_ext.cnf << 'EOF'
-basicConstraints=critical,CA:TRUE,pathlen:0
-keyUsage=critical,keyCertSign,cRLSign
-subjectKeyIdentifier=hash
-authorityKeyIdentifier=keyid,issuer
-EOF
-ls
+sudo firewall-cmd --permanent --add-service=ssh
+sudo firewall-cmd --permanent --add-service=http
+sudo firewall-cmd --permanent --add-service=https
+sudo firewall-cmd --reload
+sudo firewall-cmd --list-services
 ```
 
-Why: `CA:TRUE` allows signing certificates. `pathlen:0` = it can sign websites but not create more CAs.
+## 3. Prepare the certificate files
 
-### 3c. Sign with the root
+Go to the folder containing the exported certificates and key.
 
 ```bash
-openssl x509 -req -in csr/subCA11.csr \
-  -CA ../rootca/certs/rootCA11.crt -CAkey ../rootca/private/rootCA11.key \
-  -CAcreateserial -out certs/subCA11.crt -days 1825 -sha256 -extfile subca_ext.cnf
+# Rename the private key and restrict its permissions
+mv server.pem server.key
+chmod 600 server.key
+
+# Build the full chain (server certificate first, then intermediate)
+cat server.crt sub.crt > fullchain.crt
 ```
 
-Check: output says `Certificate request self-signature ok`, and `ls certs/` shows `subCA11.crt`.
-
----
-
-## Step 4: Website certificate
-
-### 4a. Key and CSR
+## 4. Copy the files to the system store
 
 ```bash
-cd ~/pKI/web
-openssl genrsa -out private/boomshakalaka.key 2048
-openssl req -new -key private/boomshakalaka.key -out csr/boomshakalaka.csr
+sudo mkdir -p /etc/ssl/gaurav
+sudo cp fullchain.crt server.key /etc/ssl/gaurav/
+sudo chown root:root /etc/ssl/gaurav/server.key
+sudo chmod 600 /etc/ssl/gaurav/server.key
 ```
 
-**Common Name must be `www.boomshakalaka.in`.**
-
-### 4b. Extension file (with SAN)
+## 5. Create the website
 
 ```bash
-cat > server_ext.cnf << 'EOF'
-basicConstraints=critical,CA:FALSE
-keyUsage=critical,digitalSignature,nonRepudiation,keyEncipherment,keyAgreement
-extendedKeyUsage=serverAuth,clientAuth,emailProtection
-subjectAltName=@alt_names
-
-[alt_names]
-DNS.1=www.boomshakalaka.in
-EOF
+sudo mkdir -p /var/www/gaurav
+echo "260840123014" | sudo tee /var/www/gaurav/index.html
 ```
 
-Why: browsers check `subjectAltName`, not the CN. Without it you get a name-mismatch error.
-
-### 4c. Sign with the Sub CA
+## 6. Create the virtual host
 
 ```bash
-openssl x509 -req -in csr/boomshakalaka.csr \
-  -CA ../subca/certs/subCA11.crt -CAkey ../subca/private/subCA11.key \
-  -CAcreateserial -out certs/boomshakalaka.crt -days 365 -sha256 -extfile server_ext.cnf
+sudo vim /etc/apache2/sites-available/gaurav.conf
 ```
 
-### 4d. Full chain
+Paste the following (plain text only, no Markdown links):
 
-```bash
-cat certs/boomshakalaka.crt ../subca/certs/subCA11.crt ../rootca/certs/rootCA11.crt > certs/fullchain.crt
-```
-
-Why: the server sends site cert + Sub CA (+ root) so the browser can build the chain. Order: site, sub CA, root.
-
-Check:
-```bash
-ls certs/
-openssl verify -CAfile ../rootca/certs/rootCA11.crt -untrusted ../subca/certs/subCA11.crt certs/boomshakalaka.crt
-```
-Expected: `certs/boomshakalaka.crt: OK`
-
----
-
-## Step 5: DNS (BIND9)
-
-### 5a. Install
-
-```bash
-sudo apt update && sudo apt install -y bind9 dnsutils
-```
-
-### 5b. Declare the zone
-
-```bash
-sudo nano /etc/bind/named.conf.local
-```
-
-Add:
-
-```
-zone "boomshakalaka.in" {
-    type master;
-    file "/etc/bind/db.boomshakalaka.local";
-};
-```
-
-### 5c. Zone file
-
-```bash
-sudo cp /etc/bind/db.local /etc/bind/db.boomshakalaka.local
-sudo tee /etc/bind/db.boomshakalaka.local > /dev/null << 'EOF'
-$TTL    604800
-@   IN  SOA boomshakalaka.in. root.boomshakalaka.in. (
-            3        ; Serial
-            604800   ; Refresh
-            86400    ; Retry
-            2419200  ; Expire
-            604800 ) ; Negative Cache TTL
-;
-@    IN  NS   ns.boomshakalaka.in.
-@    IN  A    192.168.1.11
-ns   IN  A    192.168.1.11
-www  IN  A    192.168.1.11
-EOF
-```
-
-Why: maps names to your server IP. The `www` record is required for `www.boomshakalaka.in`. Increase the Serial every time you edit this file.
-
-### 5d. Options file
-
-```bash
-sudo nano /etc/bind/named.conf.options
-```
-
-Content:
-
-```
-options {
-        directory "/var/cache/bind";
-        forwarders { 8.8.8.8; };
-        dnssec-validation auto;
-        listen-on-v6 { any; };
-};
-```
-
-nano keys: `Ctrl+O`, `Enter` (save), `Ctrl+X` (exit). Quit without saving: `Ctrl+X`, then `N`.
-
-### 5e. Validate and restart
-
-```bash
-sudo named-checkconf
-sudo named-checkzone boomshakalaka.in /etc/bind/db.boomshakalaka.local
-sudo systemctl restart bind9
-dig @127.0.0.1 www.boomshakalaka.in +short
-```
-
-Expected: `192.168.1.11`
-
----
-
-## Step 6: Apache HTTPS
-
-### 6a. Install Apache and test page
-
-```bash
-sudo apt install -y apache2
-echo "<h1>Welcome to boomshakalaka.in</h1>" | sudo tee /var/www/html/index.html
-```
-
-### 6b. Copy certificate files
-
-```bash
-mkdir -p ~/certs
-cp ~/pKI/rootca/certs/rootCA11.crt ~/pKI/web/certs/fullchain.crt ~/pKI/web/private/boomshakalaka.key ~/certs/
-ls -l ~/certs
-```
-
-Check: three files listed.
-
-### 6c. Virtual host
-
-```bash
-sudo tee /etc/apache2/sites-available/boomshakalaka-ssl.conf > /dev/null << 'EOF'
+```apache
 <VirtualHost *:443>
-    ServerName www.boomshakalaka.in
-    ServerAlias boomshakalaka.in
-    DocumentRoot /var/www/html
+    ServerName www.gaurav.com
+    ServerAlias gaurav.com
+    DocumentRoot /var/www/gaurav
 
     SSLEngine on
-    SSLCertificateFile    /home/sarfaraz/certs/fullchain.crt
-    SSLCertificateKeyFile /home/sarfaraz/certs/boomshakalaka.key
+    SSLCertificateFile    /etc/ssl/gaurav/fullchain.crt
+    SSLCertificateKeyFile /etc/ssl/gaurav/server.key
 </VirtualHost>
-EOF
+
+<VirtualHost *:80>
+    ServerName www.gaurav.com
+    ServerAlias gaurav.com
+    Redirect permanent / https://www.gaurav.com/
+</VirtualHost>
 ```
 
-Why: port 443 = HTTPS. The cert file is the full chain; the key file is the private key of the site certificate.
-
-### 6d. Enable and restart
+## 7. Enable SSL and the site
 
 ```bash
 sudo a2enmod ssl
-sudo a2ensite boomshakalaka-ssl
-sudo apache2ctl configtest
+sudo a2ensite gaurav.conf
+sudo apachectl configtest        # expect: Syntax OK
 sudo systemctl restart apache2
 sudo systemctl status apache2 --no-pager
 ```
 
-Expected: `Syntax OK` and `active (running)`.
+## 8. Map the domain to localhost
 
-### 6e. If Apache cannot read the files, use /etc/ssl
-
-```bash
-sudo mkdir -p /etc/ssl/boomshakalaka
-sudo cp ~/certs/fullchain.crt ~/certs/boomshakalaka.key /etc/ssl/boomshakalaka/
-sudo chmod 600 /etc/ssl/boomshakalaka/boomshakalaka.key
-sudo sed -i 's#/home/sarfaraz/certs/#/etc/ssl/boomshakalaka/#g' /etc/apache2/sites-available/boomshakalaka-ssl.conf
-sudo apache2ctl configtest && sudo systemctl restart apache2
-```
-
-### 6f. Local test on Ubuntu
+**In WSL** (`/etc/hosts`):
 
 ```bash
-curl -v --cacert ~/certs/rootCA11.crt --resolve www.boomshakalaka.in:443:127.0.0.1 https://www.boomshakalaka.in
+sudo vim /etc/hosts
 ```
 
-Expected: `SSL certificate verify ok` and the welcome page.
+```
+127.0.0.1   www.gaurav.com   gaurav.com
+```
 
----
-
-## Step 7: Windows 11 client
-
-### 7a. Copy `rootCA11.crt` to Windows
-
-Use WinSCP: protocol SFTP, host `192.168.1.11`, port `22`, user `sarfaraz`. Download `/home/sarfaraz/certs/rootCA11.crt`.
-
-Or from Windows PowerShell:
+**In Windows** (PowerShell as Administrator):
 
 ```powershell
-scp sarfaraz@192.168.1.11:/home/sarfaraz/certs/rootCA11.crt .
+notepad C:\Windows\System32\drivers\etc\hosts
 ```
 
-### 7b. Trust the root
-
-1. `Win+R`, run `certmgr.msc`
-2. Right-click **Trusted Root Certification Authorities** → **All Tasks** → **Import**
-3. Select `rootCA11.crt`, store: **Trusted Root Certification Authorities**
-4. Accept the security warning
-
-Why: Windows then trusts everything chained to your root. Never copy or import any `.key` file.
-
-### 7c. Hosts file
-
-1. Open Notepad **as Administrator**
-2. File → Open → `C:\Windows\System32\drivers\etc\hosts` (set filter to **All Files**)
-3. Add at the end and save:
-
 ```
-192.168.1.11   www.boomshakalaka.in
+127.0.0.1   www.gaurav.com   gaurav.com
 ```
 
-Check from Windows:
+Then flush the DNS cache:
+
+```powershell
+ipconfig /flushdns
 ```
-ping 192.168.1.11
-ping www.boomshakalaka.in
-```
 
----
+## 9. Trust the Root CA
 
-## Step 8: Final test
+### In WSL (for `curl`)
 
-Restart the browser, open `https://www.boomshakalaka.in`.
-Expected: padlock and "Welcome to boomshakalaka.in".
-
-Server-side verification:
+Go to the folder containing `root.crt`:
 
 ```bash
-openssl s_client -connect www.boomshakalaka.in:443 -CAfile ~/certs/rootCA11.crt </dev/null | grep -E "Verify return|subject|issuer"
+sudo cp root.crt /usr/local/share/ca-certificates/root.crt
+sudo update-ca-certificates
 ```
+
+### In Windows (for Chrome / Edge)
+
+Copy the certificate to a Windows path from WSL:
+
+```bash
+sudo cp root.crt /mnt/c/Users/gaura/root.crt
+```
+
+Import it into the Windows Trusted Root store (PowerShell as Administrator, use the same path):
+
+```powershell
+certutil -addstore -f "ROOT" C:\Users\gaura\root.crt
+```
+
+> **Firefox** uses its own certificate store. Import `root.crt` there separately: *Settings → Privacy & Security → Certificates → View Certificates → Authorities → Import*.
+
+Close and reopen the browser after importing.
+
+## 10. Verify
+
+```bash
+curl https://www.gaurav.com
+curl -v https://www.gaurav.com
+sudo ss -tlnp | grep -E ':80|:443'
+sudo openssl x509 -in /etc/ssl/gaurav/fullchain.crt -noout -subject -issuer -dates
+```
+
+Expected output of the first command:
+
+```
+260840123014
+```
+
+In the browser, open `https://www.gaurav.com`. The padlock should show a valid certificate.
 
 ---
 
@@ -358,12 +192,20 @@ openssl s_client -connect www.boomshakalaka.in:443 -CAfile ~/certs/rootCA11.crt 
 
 | Problem | Fix |
 |---------|-----|
-| `Can't open "subca_ext.cnf"` | Create the file in the folder you run the command from (Step 3b) |
-| `SSLCertificateFile ... does not exist` | Wrong username in path. Use `/home/sarfaraz/...` and re-run Step 6b |
-| Name mismatch in browser | SAN missing (Step 4b) or URL is not `www.boomshakalaka.in`. Re-issue the cert |
-| "Not secure" / untrusted | Root not in Trusted Root store; restart browser |
-| Site not reachable from Windows | Wrong IP (use `hostname -I`, not Docker `172.x` IPs); check `ping`; `sudo ufw allow 443` if firewall is on |
-| Apache fails to start | `sudo apache2ctl configtest`; check cert/key paths and that the key matches the cert |
-| Key and cert mismatch check | `openssl x509 -noout -modulus -in ~/pKI/web/certs/boomshakalaka.crt \| md5sum` and `openssl rsa -noout -modulus -in ~/pKI/web/private/boomshakalaka.key \| md5sum` must match |
-| DNS returns nothing | Run `named-checkzone`; confirm the `www` record; restart bind9 |
-| Changed the IP | Edit zone file, increase Serial, restart bind9, update Windows hosts file |
+| `systemctl reload` says "Interactive authentication required" | Run with `sudo` |
+| `</VirtualHost> without matching <VirtualHost>` | Opening tag is missing or malformed in `gaurav.conf`; check for stray Markdown like `[www.gaurav.com](...)` |
+| `apache2.conf` error on line 225 | That line only includes `sites-enabled/*.conf`; the real error is in the site file named in the message. Run `sudo apache2ctl configtest` |
+| `curl` works but browser does not | Windows hosts file entry or Windows trust store import is missing |
+| Browser shows certificate warning | Root CA not imported into the browser's trust store, or SAN missing in the certificate |
+| `ERR_CONNECTION_REFUSED` | Apache is not running or SSL module/site not enabled |
+| `ERR_NAME_NOT_RESOLVED` | Windows hosts entry missing; run `ipconfig /flushdns` |
+
+## Useful commands
+
+```bash
+sudo systemctl status apache2 --no-pager     # service status
+sudo apache2ctl configtest                   # syntax check
+sudo journalctl -xeu apache2.service         # service logs
+sudo tail -f /var/log/apache2/error.log      # Apache error log
+sudo a2dissite gaurav.conf                   # disable site
+```
